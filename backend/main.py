@@ -48,7 +48,18 @@ from agent_sanitizer import (
 from database import (
     DATA_DIR, SessionLocal, init_db, User, Domain, Mailbox,
     MailboxGroup, MailboxLabel, MailboxLabelMapping, Mail, Tag,
-    UserDomainGrant, MailboxHistory,
+    UserDomainGrant, MailboxHistory, SendIdentity,
+)
+from send_identity import (
+    CHANNEL_DEFAULT_PROVIDER,
+    OAUTH2_CHANNELS,
+    ChannelNotImplementedError,
+    dispatch_send,
+    find_oauth2_identity_by_address,
+    identity_for_mailbox,
+    identity_for_row,
+    list_identities,
+    resolve_identity,
 )
 from auth_portal import (
     register_auth_middleware_and_routes,
@@ -81,6 +92,12 @@ from mcp_server import (
     mcp_lifespan_context,
     write_agent_audit_log,
 )
+from push_outbox import (
+    enqueue_push_for_mail,
+    push_status,
+    push_worker_loop,
+    retry_failed_push,
+)
 
 VMAIL_DIR = os.environ.get("PRISM_VMAIL_DIR", "/var/vmail")
 POSTFIX_VMAILBOX = os.environ.get("PRISM_POSTFIX_VMAILBOX", "/etc/postfix/vmailbox")
@@ -104,6 +121,7 @@ init_db()
 async def _app_lifespan(application: FastAPI):
     _run_initial_local_bootstrap_once()
     _start_background_imap_daemon_once()
+    _start_background_push_worker_once()
     async with mcp_lifespan_context():
         yield
 
@@ -527,6 +545,255 @@ def extract_verification_codes(subject: str, body_text: str) -> List[str]:
                     return codes
 
     return codes[:5]
+
+# ----------------- ORIGINAL RECIPIENT CLASSIFICATION -----------------
+# 转发聚合场景：各邮箱转发到枢纽箱，靠原始收件人分类。转发邮件的 To 头完整保留，
+# Delivered-To 形成转发链（每跳在顶部 prepend），X-Original-To 为兜底。
+# 解析优先级：To/Cc（排除枢纽自身）→ Delivered-To 链（排除枢纽，取链尾即最早一跳）
+# → X-Original-To（排除枢纽）→ 仅剩枢纽地址时回退枢纽本身（直投邮件归枢纽域）。
+# 解析失败一律留空，绝不抛错阻断入库。
+
+def _normalize_email_address(raw: Any) -> str:
+    """Normalize a bare address to lowercase, or return '' when not a plausible address."""
+    try:
+        addr = str(raw or "").strip().strip("<>").strip().strip(",;").strip()
+    except Exception:
+        return ""
+    addr = addr.lower()
+    if not addr or len(addr) > 254 or addr.count("@") != 1:
+        return ""
+    local, domain = addr.split("@", 1)
+    domain = domain.rstrip(".")
+    if not local or local.startswith(".") or local.endswith("."):
+        return ""
+    if any(ch.isspace() or ch in '()<>[]:;,"\\' for ch in local):
+        return ""
+    if not domain or len(domain) > 253:
+        return ""
+    for label in domain.split("."):
+        if not label or len(label) > 63 or label.startswith("-") or label.endswith("-"):
+            return ""
+        if not all(ch.isalnum() or ch == "-" for ch in label):
+            return ""
+    return f"{local}@{domain}"
+
+
+def _extract_addresses_from_values(values: List[Any]) -> List[str]:
+    """Extract normalized addresses from raw header values, order-preserving, deduped.
+
+    Handles 'Name <addr>', multi-address lists and GitHub-style notification
+    addresses; falls back to a regex scan for malformed values getaddresses
+    cannot parse. Unparseable values (e.g. undisclosed-recipients) yield nothing.
+    """
+    found: List[str] = []
+    seen: set[str] = set()
+    for value in values or []:
+        if value is None:
+            continue
+        text = str(value).strip()
+        if not text:
+            continue
+        candidates: List[str] = []
+        try:
+            candidates = [addr for _name, addr in getaddresses([text])]
+        except Exception:
+            candidates = []
+        normalized = [a for a in (_normalize_email_address(c) for c in candidates) if a]
+        if not normalized:
+            for m in re.finditer(r"[^\s<>,;()\[\]]+@[^\s<>,;()\[\]]+", text):
+                addr = _normalize_email_address(m.group(0).rstrip("."))
+                if addr:
+                    normalized.append(addr)
+        for addr in normalized:
+            if addr not in seen:
+                seen.add(addr)
+                found.append(addr)
+    return found
+
+
+def _header_values(msg: Any, name: str) -> List[str]:
+    try:
+        raw_values = msg.get_all(name, []) or []
+    except Exception:
+        return []
+    values: List[str] = []
+    for raw in raw_values:
+        try:
+            values.append(str(raw))
+        except Exception:
+            continue
+    return values
+
+
+def _recipient_tuple(address: str) -> tuple[str, str]:
+    if not address:
+        return ("", "")
+    return (address, address.rsplit("@", 1)[1])
+
+
+def extract_original_recipient(msg: Any, mailbox_address: str = "") -> tuple[str, str]:
+    """Return (recipient_address, recipient_domain) for an incoming message.
+
+    mailbox_address is the hub mailbox the message landed in; it is excluded
+    when looking for the original recipient so forwarded mail classifies by
+    its pre-forward address. Direct mail addressed only to the hub falls back
+    to the hub address itself. Returns ('', '') when nothing parses.
+    """
+    hub = _normalize_email_address(mailbox_address)
+    hub_fallback = ""
+    try:
+        # 1) To / Cc — forwarding preserves the original To header verbatim.
+        to_cc = _extract_addresses_from_values(
+            _header_values(msg, "To") + _header_values(msg, "Cc")
+        )
+        non_hub = [a for a in to_cc if a != hub]
+        if non_hub:
+            return _recipient_tuple(non_hub[0])
+        if to_cc:
+            hub_fallback = to_cc[0]
+
+        # 2) Delivered-To chain — each hop prepends, so the last non-hub entry
+        #    is the earliest (original) delivery address.
+        delivered = _extract_addresses_from_values(_header_values(msg, "Delivered-To"))
+        non_hub = [a for a in delivered if a != hub]
+        if non_hub:
+            return _recipient_tuple(non_hub[-1])
+        if delivered and not hub_fallback:
+            hub_fallback = delivered[0]
+
+        # 3) X-Original-To — set by the final MTA, same chain convention.
+        x_original = _extract_addresses_from_values(_header_values(msg, "X-Original-To"))
+        non_hub = [a for a in x_original if a != hub]
+        if non_hub:
+            return _recipient_tuple(non_hub[-1])
+        if x_original and not hub_fallback:
+            hub_fallback = x_original[0]
+    except Exception:
+        return ("", "")
+    return _recipient_tuple(hub_fallback)
+
+
+def parse_original_recipient_from_string(
+    value: Any, mailbox_address: str = ""
+) -> tuple[str, str]:
+    """Parse a stored recipient string (backfill path; only the To header survives)."""
+    hub = _normalize_email_address(mailbox_address)
+    addresses = _extract_addresses_from_values([value])
+    non_hub = [a for a in addresses if a != hub]
+    if non_hub:
+        return _recipient_tuple(non_hub[0])
+    if addresses:
+        return _recipient_tuple(addresses[0])
+    return ("", "")
+
+
+def recipient_classification_tags(address: str, domain: str) -> List[str]:
+    address = _normalize_email_address(address)
+    domain = (domain or "").strip().lower() or (
+        address.rsplit("@", 1)[1] if address else ""
+    )
+    if not address or not domain:
+        return []
+    return [f"域:{domain}", f"收件人:{address}"]
+
+
+def _merge_tags(existing: List[str], extra: List[str]) -> List[str]:
+    merged: List[str] = []
+    seen: set[str] = set()
+    for tag in list(existing or []) + list(extra or []):
+        clean = str(tag or "").strip()
+        if clean and clean not in seen:
+            seen.add(clean)
+            merged.append(clean)
+    return merged
+
+
+def _safe_mail_tags(mail: Mail) -> List[str]:
+    try:
+        tags = mail.tags
+    except Exception:
+        return []
+    return tags if isinstance(tags, list) else []
+
+
+def backfill_recipient_classification(db: Session) -> int:
+    """Idempotently backfill recipient_address/domain + classification tags.
+
+    Parses the stored recipient field (the original To header) for received
+    mail (sent/drafts excluded — their recipient is the other party, not a
+    classification identity). Existing non-empty fields are never overwritten;
+    missing tags are merged without duplication, so re-running is a no-op.
+    Returns the number of rows updated.
+    """
+    updated = 0
+    last_id = 0
+    while True:
+        # Lightweight columns only — never hydrate body blobs for a startup scan.
+        rows = (
+            db.query(
+                Mail.id,
+                Mail.recipient,
+                Mail.recipient_address,
+                Mail.recipient_domain,
+                Mail.tags_json,
+                Mailbox.address,
+            )
+            .outerjoin(Mailbox, Mail.mailbox_id == Mailbox.id)
+            .filter(
+                Mail.id > last_id,
+                Mail.is_deleted == False,
+                Mail.folder.notin_(["sent", "drafts"]),
+            )
+            .order_by(Mail.id.asc())
+            .limit(500)
+            .all()
+        )
+        if not rows:
+            break
+        batch_changed = False
+        for mail_id, recipient, stored_address, stored_domain, tags_json, mailbox_address in rows:
+            last_id = mail_id
+            address = _normalize_email_address(stored_address)
+            domain = (stored_domain or "").strip().lower()
+            if not address:
+                parsed_address, parsed_domain = parse_original_recipient_from_string(
+                    recipient, mailbox_address or ""
+                )
+                address = parsed_address
+                if not domain:
+                    domain = parsed_domain
+            if address and not domain:
+                domain = address.rsplit("@", 1)[1]
+            if not address:
+                continue
+            try:
+                existing_tags = json.loads(tags_json) if tags_json else []
+                if not isinstance(existing_tags, list):
+                    existing_tags = []
+            except Exception:
+                existing_tags = []
+            merged_tags = _merge_tags(
+                existing_tags, recipient_classification_tags(address, domain)
+            )
+            changes: Dict[str, Any] = {}
+            if (stored_address or "") != address:
+                changes[Mail.recipient_address] = address
+            if (stored_domain or "") != domain:
+                changes[Mail.recipient_domain] = domain
+            if merged_tags != existing_tags:
+                changes[Mail.tags_json] = json.dumps(merged_tags, ensure_ascii=False)
+            if changes:
+                db.query(Mail).filter(Mail.id == mail_id).update(
+                    changes, synchronize_session="fetch"
+                )
+                updated += 1
+                batch_changed = True
+        if batch_changed:
+            db.commit()
+        else:
+            db.rollback()
+    return updated
+
 
 def extract_links(body_text: str, body_html: str) -> List[str]:
     """Extract actionable URLs strictly from visible DOM elements and visible text."""
@@ -1380,6 +1647,13 @@ def sync_maildir_to_db(
                         subject = str(msg.get("Subject", "(无主题)") or "(无主题)").strip()
                         sender = str(msg.get("From", "Unknown") or "Unknown").strip()
                         recipient = str(msg.get("To", full_address) or full_address).strip()
+                        # 原始收件人分类仅针对收到的邮件；sent/drafts 的收件人是对方，不打标。
+                        if folder_type == "inbox":
+                            recipient_address, recipient_domain = extract_original_recipient(
+                                msg, full_address
+                            )
+                        else:
+                            recipient_address, recipient_domain = "", ""
                         msg_id = str(msg.get("Message-ID", "") or "").strip()
                         date_str = str(msg.get("Date", "") or "").strip()
 
@@ -1427,6 +1701,17 @@ def sync_maildir_to_db(
                                     if body_html:
                                         legacy_row.body_html = body_html
                                     legacy_row.preview = preview
+                                    if recipient_address and not (legacy_row.recipient_address or ""):
+                                        legacy_row.recipient_address = recipient_address
+                                        legacy_row.recipient_domain = recipient_domain
+                                    if recipient_address:
+                                        legacy_row.tags = _merge_tags(
+                                            _safe_mail_tags(legacy_row),
+                                            recipient_classification_tags(
+                                                legacy_row.recipient_address or recipient_address,
+                                                legacy_row.recipient_domain or recipient_domain,
+                                            ),
+                                        )
                                     if attachments:
                                         legacy_row.has_attachments = True
                                         legacy_row.attachments_json = json.dumps(attachments, ensure_ascii=False)
@@ -1456,6 +1741,10 @@ def sync_maildir_to_db(
                             tags.append("测试")
                         if is_junk:
                             tags.append("垃圾箱")
+                        tags = _merge_tags(
+                            tags,
+                            recipient_classification_tags(recipient_address, recipient_domain),
+                        )
 
                         # Determine read status from Maildir flags (:2,S means Seen)
                         is_seen = ":2," in filename and "S" in filename.split(":2,")[-1]
@@ -1465,6 +1754,8 @@ def sync_maildir_to_db(
                             folder=folder_type,
                             sender=sender,
                             recipient=recipient,
+                            recipient_address=recipient_address,
+                            recipient_domain=recipient_domain,
                             subject=subject,
                             preview=preview,
                             body_html=body_html,
@@ -1484,6 +1775,9 @@ def sync_maildir_to_db(
                             with db.begin_nested():
                                 db.add(mail_entry)
                                 db.flush()
+                                # 推送 outbox 与入库同事务（inbox 才推、历史信被
+                                # 新鲜度窗口挡住；失败只降级不推，不影响入库）。
+                                enqueue_push_for_mail(db, mail_entry)
                             existing_mail_map[maildir_key] = (
                                 mail_entry.id,
                                 file_full,
@@ -1804,6 +2098,92 @@ _ext_mb_locks: Dict[int, threading.Lock] = {}
 _ext_mb_last_sync_ts: Dict[int, float] = {}
 EXT_TARGETED_SYNC_MIN_INTERVAL_SEC = 5.0
 
+# 外部邮箱同步失败退避（进程内状态，与 _ext_mb_last_sync_ts 同风格；重启清零可接受，
+# 因为退避的目的是避免守护进程每 45 秒对已失效凭据无限重试登录触发服务商锁号）。
+# 认证失败：5min → 15min → 1h 封顶指数退避；普通错误：连续失败 3 次后退避 5min。
+_ext_mb_backoff: Dict[int, Dict[str, Any]] = {}
+_ext_mb_backoff_guard = threading.Lock()
+EXT_AUTH_BACKOFF_BASE_SEC = 300.0
+EXT_AUTH_BACKOFF_MAX_SEC = 3600.0
+EXT_GENERIC_FAILURE_THRESHOLD = 3
+EXT_GENERIC_BACKOFF_SEC = 300.0
+
+_AUTH_ERROR_HINTS = (
+    "authenticationfailed",
+    "authentication failed",
+    "invalid credentials",
+    "login failed",
+    "login failure",
+    "invalid login",
+    "bad credentials",
+    "credentials rejected",
+    "auth failed",
+    "authorization failed",
+    "password expired",
+    "app password",
+    "授权码",
+    "密码错误",
+    "登录失败",
+    "认证失败",
+)
+
+
+def _is_imap_auth_error(exc: BaseException, stage: str = "") -> bool:
+    """区分认证失败与普通网络/协议错误。
+
+    login 阶段抛出的 imaplib.IMAP4.error 基本就是服务端拒绝凭据（网络问题
+    在连接阶段就以 OSError/SSL 错误形式抛出，不会走到 login）；其他阶段则
+    靠错误文本关键词判定。
+    """
+    text = str(exc).lower()
+    if any(hint in text for hint in _AUTH_ERROR_HINTS):
+        return True
+    if stage == "login" and isinstance(exc, imaplib.IMAP4.error):
+        return True
+    return False
+
+
+def _ext_backoff_remaining(mailbox_id: int) -> float:
+    """返回该邮箱剩余退避秒数（0 表示可同步）。"""
+    with _ext_mb_backoff_guard:
+        state = _ext_mb_backoff.get(mailbox_id)
+        if not state:
+            return 0.0
+        return max(0.0, float(state.get("until", 0.0)) - time.time())
+
+
+def _record_ext_sync_failure(mailbox_id: int, is_auth: bool) -> float:
+    """记录一次同步失败，返回本次退避秒数（0 表示不退避）。"""
+    now_ts = time.time()
+    with _ext_mb_backoff_guard:
+        state = _ext_mb_backoff.setdefault(
+            mailbox_id, {"auth_failures": 0, "failures": 0, "until": 0.0, "kind": ""}
+        )
+        if is_auth:
+            state["auth_failures"] = int(state.get("auth_failures", 0)) + 1
+            delay = min(
+                EXT_AUTH_BACKOFF_BASE_SEC * (3 ** (state["auth_failures"] - 1)),
+                EXT_AUTH_BACKOFF_MAX_SEC,
+            )
+            state["kind"] = "auth"
+        else:
+            state["failures"] = int(state.get("failures", 0)) + 1
+            delay = (
+                EXT_GENERIC_BACKOFF_SEC
+                if state["failures"] >= EXT_GENERIC_FAILURE_THRESHOLD
+                else 0.0
+            )
+            if delay:
+                state["kind"] = "error"
+        if delay:
+            state["until"] = now_ts + delay
+        return delay
+
+
+def _clear_ext_sync_backoff(mailbox_id: int) -> None:
+    with _ext_mb_backoff_guard:
+        _ext_mb_backoff.pop(mailbox_id, None)
+
 
 def _get_ext_mailbox_lock(mailbox_id: int) -> threading.Lock:
     with _ext_mb_locks_guard:
@@ -1830,21 +2210,42 @@ def sync_single_external_mailbox(
     mb: Mailbox,
     max_fetch: int = 40,
     mode: str = "hybrid",
+    force: bool = False,
 ) -> int:
-    """Pull messages via IMAP with newest-first priority and non-starving cursor backfill."""
+    """Pull messages via IMAP with newest-first priority and non-starving cursor backfill.
+
+    force=True 表示用户手动同步，可绕过失败退避一次（凭据刚更新时不用干等）；
+    守护进程与自动同步不传 force，受退避约束。
+    """
     ext_pwd = mb.get_auth_password()
     if not mb.is_external or not mb.imap_host or not ext_pwd:
         return 0
 
     mb_lock = _get_ext_mailbox_lock(mb.id)
     new_count = 0
+    stage = "connect"
     with mb_lock:
+        if not force:
+            remaining = _ext_backoff_remaining(mb.id)
+            if remaining > 0:
+                with _ext_mb_backoff_guard:
+                    kind = str((_ext_mb_backoff.get(mb.id) or {}).get("kind") or "error")
+                mb.sync_status = f"backoff: {kind} failure, retry in {int(remaining)}s"[:100]
+                try:
+                    db.commit()
+                except Exception:
+                    db.rollback()
+                return 0
         _ext_mb_last_sync_ts[mb.id] = time.time()
         try:
             imap_ip = validate_external_mail_endpoint(mb.imap_host, int(mb.imap_port or 993))
             ssl_ctx = ssl.create_default_context()
             imap = SafeIMAP4_SSL(mb.imap_host, int(mb.imap_port or 993), imap_ip, ssl_ctx, timeout=15)
+            stage = "login"
             imap.login(mb.address, ext_pwd)
+            stage = "sync"
+            # 登录成功即证明凭据有效，清零退避计数。
+            _clear_ext_sync_backoff(mb.id)
             try:
                 imap._simple_command("ID", '("name" "PrismMail" "version" "3.1" "vendor" "PrismMail")')
             except Exception:
@@ -1980,6 +2381,17 @@ def sync_single_external_mailbox(
                 selected_uids = newest_slice + backfill_slice
                 backfill_selected = list(backfill_slice)
 
+            # 推送判定用的 backfill 片集合：只有 backfill 模式、或 hybrid 且
+            # 缺失量超过 cap 时的 backfill 切片才算历史回填。missing<=cap 时
+            # backfill_selected 含全部缺失（含刚到的新邮件），不能据此判定，
+            # 那种情况靠推送的新鲜度窗口挡历史信。
+            if effective_mode == "backfill" or (
+                effective_mode == "hybrid" and len(missing_uids) > cap
+            ):
+                push_backfill_uids = set(backfill_selected)
+            else:
+                push_backfill_uids = set()
+
             completed_uids: set[str] = set()
             failed_uids: List[str] = []
             for uid_str in selected_uids:
@@ -2006,6 +2418,9 @@ def sync_single_external_mailbox(
                     subject = str(msg.get("Subject", "(无主题)") or "(无主题)").strip()
                     sender = str(msg.get("From", "Unknown") or "Unknown").strip()
                     recipient = str(msg.get("To", mb.address) or mb.address).strip()
+                    recipient_address, recipient_domain = extract_original_recipient(
+                        msg, mb.address
+                    )
                     msg_id = str(msg.get("Message-ID", "") or "").strip()
                     date_str = str(msg.get("Date", "") or "").strip()
 
@@ -2029,6 +2444,10 @@ def sync_single_external_mailbox(
                         tags.append("DMARC")
                     if "test" in subject.lower():
                         tags.append("测试")
+                    tags = _merge_tags(
+                        tags,
+                        recipient_classification_tags(recipient_address, recipient_domain),
+                    )
 
                     is_seen = "\\Seen" in flags_str or "\\seen" in flags_str.lower()
 
@@ -2047,6 +2466,8 @@ def sync_single_external_mailbox(
                         folder="inbox",
                         sender=sender,
                         recipient=recipient,
+                        recipient_address=recipient_address,
+                        recipient_domain=recipient_domain,
                         subject=subject,
                         preview=preview,
                         body_html=body_html,
@@ -2064,12 +2485,27 @@ def sync_single_external_mailbox(
                     )
                     try:
                         db.add(mail_entry)
+                        db.flush()
+                        # 推送 outbox 与入库同事务；backfill 片不推，历史信
+                        # 被新鲜度窗口挡住。入队失败只降级不推，不影响入库。
+                        enqueue_push_for_mail(
+                            db, mail_entry,
+                            is_backfill=uid_str in push_backfill_uids,
+                        )
                         db.commit()
                         new_count += 1
                     except IntegrityError:
+                        # 已入库（唯一键冲突）视为完成，不重复拉取。
                         db.rollback()
+                    except Exception:
+                        # 其他 DB 错误必须 rollback，否则 session 进入
+                        # pending-rollback 状态，后续所有邮件/邮箱全失败。
+                        # 该 UID 不算完成，留待下轮重试。
+                        db.rollback()
+                        raise
                     completed_uids.add(uid_str)
                 except Exception as inner_e:
+                    db.rollback()
                     failed_uids.append(uid_str)
                     print(f"IMAP fetch UID {uid_str} notice ({mb.address}): {inner_e}")
 
@@ -2093,9 +2529,18 @@ def sync_single_external_mailbox(
             except Exception:
                 pass
         except Exception as e:
-            mb.sync_status = f"error: {str(e)[:80]}"
-            db.commit()
-            print(f"External IMAP sync error ({mb.address}): {e}")
+            db.rollback()
+            is_auth = _is_imap_auth_error(e, stage)
+            delay = _record_ext_sync_failure(mb.id, is_auth)
+            kind = "auth_error" if is_auth else "error"
+            mb.sync_status = f"{kind}: {str(e)[:60]}"[:100]
+            if delay:
+                mb.sync_status = f"backoff: {kind}, retry in {int(delay)}s ({str(e)[:40]})"[:100]
+            try:
+                db.commit()
+            except Exception:
+                db.rollback()
+            print(f"External IMAP sync error ({mb.address}): {e} (backoff {int(delay)}s)")
 
     return new_count
 
@@ -2120,7 +2565,14 @@ def sync_all_external_mailboxes(force: bool = False) -> int:
         with SessionLocal() as ext_db:
             ext_mbs = ext_db.query(Mailbox).filter(Mailbox.is_external == True).all()
             for mb in ext_mbs:
-                total_new += sync_single_external_mailbox(ext_db, mb, max_fetch=40, mode="hybrid")
+                try:
+                    total_new += sync_single_external_mailbox(
+                        ext_db, mb, max_fetch=40, mode="hybrid", force=force
+                    )
+                except Exception as e:
+                    # 单个邮箱异常不能堵死本轮剩余邮箱。
+                    ext_db.rollback()
+                    print(f"External IMAP sync skipped mailbox ({mb.address}): {e}")
     finally:
         _ext_sync_lock.release()
     return total_new
@@ -2132,7 +2584,11 @@ def backfill_all_external_mailboxes(max_fetch: int = 30) -> int:
     with SessionLocal() as ext_db:
         ext_mbs = ext_db.query(Mailbox).filter(Mailbox.is_external == True).all()
         for mb in ext_mbs:
-            total_new += backfill_single_external_mailbox(ext_db, mb, max_fetch=max_fetch)
+            try:
+                total_new += backfill_single_external_mailbox(ext_db, mb, max_fetch=max_fetch)
+            except Exception as e:
+                ext_db.rollback()
+                print(f"External IMAP backfill skipped mailbox ({mb.address}): {e}")
     return total_new
 
 
@@ -2159,7 +2615,7 @@ def _sync_user_maildir(db: Session, user: User, force: bool = False, sync_extern
             try:
                 sync_single_external_mailbox(db, mb, max_fetch=20, mode="realtime")
             except Exception:
-                pass
+                db.rollback()
 
 
 def sync_target_external_mailboxes_for_agent(
@@ -2234,7 +2690,11 @@ def sync_target_external_mailboxes_for_agent(
             continue
         if _get_ext_mailbox_lock(mb.id).locked():
             continue
-        synced_total += sync_single_external_mailbox(db, mb, max_fetch=20, mode="realtime")
+        try:
+            synced_total += sync_single_external_mailbox(db, mb, max_fetch=20, mode="realtime")
+        except Exception as e:
+            db.rollback()
+            print(f"External IMAP targeted sync skipped mailbox ({mb.address}): {e}")
     return synced_total
 
 
@@ -2260,6 +2720,7 @@ def _external_imap_daemon_loop():
 _startup_guard_lock = threading.Lock()
 _local_bootstrap_done = False
 _imap_daemon_started = False
+_push_worker_started = False
 
 
 def _run_initial_local_bootstrap_once() -> None:
@@ -2274,6 +2735,11 @@ def _run_initial_local_bootstrap_once() -> None:
     _upgrade_legacy_dovecot_passwords()
     with SessionLocal() as db_session:
         sync_maildir_to_db(db_session, force=False)
+        try:
+            backfill_recipient_classification(db_session)
+        except Exception as e:
+            db_session.rollback()
+            print("Recipient classification backfill notice:", e)
         for mb_item in db_session.query(Mailbox).all():
             if mb_item.domain and not mb_item.is_external and not getattr(mb_item.domain, "is_external", False):
                 provision_system_mailbox(mb_item.domain.name, mb_item.prefix)
@@ -2289,6 +2755,24 @@ def _start_background_imap_daemon_once() -> None:
             return
         _imap_daemon_started = True
     threading.Thread(target=_external_imap_daemon_loop, daemon=True, name="prism_ext_imap_daemon").start()
+
+
+def _start_background_push_worker_once() -> None:
+    """Start the push-outbox dispatch thread inside FastAPI lifespan (once per process).
+
+    与 IMAP 守护同风格。未配置任何渠道时 worker 只做廉价轮询（pending 为空
+    即睡），这样之后配好渠道、或重启后有遗留 pending，都能直接接上。
+    """
+    global _push_worker_started
+    if os.environ.get("PRISM_DISABLE_BACKGROUND_SYNC", "").strip() == "1":
+        return
+    if os.environ.get("PRISM_PUSH_DISABLE_WORKER", "").strip() == "1":
+        return
+    with _startup_guard_lock:
+        if _push_worker_started:
+            return
+        _push_worker_started = True
+    threading.Thread(target=push_worker_loop, daemon=True, name="prism_push_worker").start()
 
 
 # Run cheap local file/DB bootstrap safely (background daemon starts in FastAPI lifespan)
@@ -2906,7 +3390,8 @@ def create_or_update_external_mailbox(payload: ExternalMailboxPayload, request: 
             db.commit()
 
     # Run initial sync immediately (if sync_history=False, this locks baseline UID without pulling old mail)
-    synced_count = sync_single_external_mailbox(db, mb, max_fetch=40)
+    # 凭据刚接入/更新，绕过退避立即验证。
+    synced_count = sync_single_external_mailbox(db, mb, max_fetch=40, force=True)
     action_word = "成功接入" if is_new_ext_mb else "已更新"
     if not bool(getattr(mb, "sync_history", True)):
         if synced_count > 0:
@@ -2934,9 +3419,10 @@ def manual_sync_external_mailbox(mailbox_id: int, request: Request, db: Session 
     if not mb or not mb.is_external:
         raise HTTPException(status_code=404, detail="未找到该外部邮箱")
     _check_agent_policy(request, target_address=mb.address, is_sync=True)
-    new_count = sync_single_external_mailbox(db, mb, max_fetch=50)
+    # 手动同步绕过退避一次。
+    new_count = sync_single_external_mailbox(db, mb, max_fetch=50, force=True)
     sync_st = str(mb.sync_status or "ok")
-    if sync_st.startswith("error"):
+    if sync_st.startswith(("error", "auth_error", "backoff")):
         status_val = "error"
     elif sync_st.startswith("partial_error"):
         status_val = "partial_error"
@@ -3733,6 +4219,8 @@ def apply_mail_scope_filters(
     group_id: Optional[int] = None,
     role: Optional[str] = None,
     tag: Optional[str] = None,
+    recipient_domain: Optional[str] = None,
+    recipient_address: Optional[str] = None,
     accessible_mailbox_ids: Optional[List[int]] = None,
     user: Optional[User] = None,
 ):
@@ -3783,6 +4271,14 @@ def apply_mail_scope_filters(
     if tag:
         escaped_tag = _escape_like(json.dumps(tag, ensure_ascii=False))
         query = query.filter(Mail.tags_json.ilike(f"%{escaped_tag}%", escape="\\"))
+    if recipient_domain and recipient_domain.strip():
+        query = query.filter(
+            Mail.recipient_domain == recipient_domain.strip().lower().lstrip("@")
+        )
+    if recipient_address and recipient_address.strip():
+        query = query.filter(
+            Mail.recipient_address == recipient_address.strip().lower()
+        )
     return query
 
 @app.get("/api/mails")
@@ -3795,6 +4291,8 @@ def list_mails(
     group_id: Optional[int] = None,
     role: Optional[str] = None,
     tag: Optional[str] = None,
+    recipient_domain: Optional[str] = None,
+    recipient_address: Optional[str] = None,
     folder: str = "inbox",
     search: Optional[str] = None,
     force_sync: bool = False,
@@ -3814,6 +4312,7 @@ def list_mails(
         db.query(Mail), db,
         domain_id=domain_id, mailbox_id=mailbox_id, label_id=label_id,
         smart_filter=smart_filter, group_id=group_id, role=role, tag=tag,
+        recipient_domain=recipient_domain, recipient_address=recipient_address,
         accessible_mailbox_ids=accessible_ids, user=user,
     )
 
@@ -3829,6 +4328,8 @@ def list_mails(
                 Mail.subject.ilike(p, escape="\\"),
                 Mail.sender.ilike(p, escape="\\"),
                 Mail.recipient.ilike(p, escape="\\"),
+                Mail.recipient_address.ilike(p, escape="\\"),
+                Mail.recipient_domain.ilike(p, escape="\\"),
                 Mail.preview.ilike(p, escape="\\"),
                 Mail.body_text.ilike(p, escape="\\")
             )
@@ -3846,6 +4347,8 @@ def list_mails(
             "folder": m.folder,
             "sender": m.sender,
             "recipient": m.recipient,
+            "recipient_address": getattr(m, "recipient_address", "") or "",
+            "recipient_domain": getattr(m, "recipient_domain", "") or "",
             "subject": m.subject,
             "preview": m.preview,
             "has_attachments": m.has_attachments,
@@ -3872,6 +4375,8 @@ def get_mail_counts(
     group_id: Optional[int] = None,
     role: Optional[str] = None,
     tag: Optional[str] = None,
+    recipient_domain: Optional[str] = None,
+    recipient_address: Optional[str] = None,
     db: Session = Depends(get_db)
 ):
     user = require_current_user(request, db)
@@ -3880,6 +4385,7 @@ def get_mail_counts(
         db.query(Mail), db,
         domain_id=domain_id, mailbox_id=mailbox_id, label_id=label_id,
         smart_filter=smart_filter, group_id=group_id, role=role, tag=tag,
+        recipient_domain=recipient_domain, recipient_address=recipient_address,
         accessible_mailbox_ids=accessible_ids, user=user,
     )
     return {
@@ -3890,6 +4396,93 @@ def get_mail_counts(
         "drafts": q.filter(Mail.folder == "drafts").count(),
         "trash": q.filter(Mail.folder == "trash").count(),
     }
+
+@app.get("/api/recipient-domains")
+def list_recipient_domains(request: Request, db: Session = Depends(get_db)):
+    """原始收件人域树：domain → recipient address → count（当前用户权限范围内）。
+
+    仅统计已分类的收到的邮件（sent/drafts 与已删除除外）。
+    返回 {"total": N, "domains": [{"domain", "count", "unread_count",
+    "recipients": [{"address", "count", "unread_count"}]}]}，
+    域与地址均按 count 降序、名称升序。
+    """
+    user = require_current_user(request, db)
+    accessible_ids = get_user_accessible_mailbox_ids(db, user)
+    if not accessible_ids:
+        return {"total": 0, "domains": []}
+    rows = (
+        db.query(
+            Mail.recipient_domain,
+            Mail.recipient_address,
+            Mail.is_read,
+            func.count(Mail.id),
+        )
+        .filter(
+            Mail.is_deleted == False,
+            Mail.mailbox_id.in_(accessible_ids),
+            Mail.folder.notin_(["sent", "drafts"]),
+            Mail.recipient_domain.isnot(None),
+            Mail.recipient_domain != "",
+            Mail.recipient_address.isnot(None),
+            Mail.recipient_address != "",
+        )
+        .group_by(Mail.recipient_domain, Mail.recipient_address, Mail.is_read)
+        .all()
+    )
+    tree: Dict[str, Dict[str, Any]] = {}
+    total = 0
+    for domain, address, is_read, count in rows:
+        count = int(count or 0)
+        total += count
+        domain_node = tree.setdefault(
+            domain, {"domain": domain, "count": 0, "unread_count": 0, "_recipients": {}}
+        )
+        domain_node["count"] += count
+        if not is_read:
+            domain_node["unread_count"] += count
+        recipient_node = domain_node["_recipients"].setdefault(
+            address, {"address": address, "count": 0, "unread_count": 0}
+        )
+        recipient_node["count"] += count
+        if not is_read:
+            recipient_node["unread_count"] += count
+    domains = []
+    for domain_node in tree.values():
+        recipients = sorted(
+            domain_node.pop("_recipients").values(),
+            key=lambda r: (-r["count"], r["address"]),
+        )
+        domain_node["recipients"] = recipients
+        domains.append(domain_node)
+    domains.sort(key=lambda d: (-d["count"], d["domain"]))
+    return {"total": total, "domains": domains}
+
+# ----------------- 多渠道推送 outbox -----------------
+# 渠道配置是部署级（env），状态/重试属运维动作，限管理员会话（同其他系统
+# 设置接口）；响应只含 configured/partial 布尔与计数，不含任何 token/key。
+
+@app.get("/api/push/status")
+def get_push_status(request: Request, db: Session = Depends(get_db)):
+    """各渠道配置状态（不泄露凭据）、规则摘要、outbox 按状态计数。"""
+    require_admin_user(request, db, session_only=True)
+    return push_status(db)
+
+
+class PushRetryRequest(BaseModel):
+    ids: Optional[List[int]] = None
+
+
+@app.post("/api/push/retry-failed")
+def post_push_retry_failed(
+    request: Request,
+    payload: Optional[PushRetryRequest] = None,
+    db: Session = Depends(get_db),
+):
+    """把 failed 的 outbox 行重置为 pending 待 worker 重发（可指定 ids，缺省全部）。"""
+    require_admin_user(request, db, session_only=True)
+    reset = retry_failed_push(db, ids=payload.ids if payload else None)
+    return {"reset": reset}
+
 
 @app.get("/api/mails/{mail_id}")
 def get_mail_detail(
@@ -3919,6 +4512,8 @@ def get_mail_detail(
         "folder": m.folder,
         "sender": m.sender,
         "recipient": m.recipient,
+        "recipient_address": getattr(m, "recipient_address", "") or "",
+        "recipient_domain": getattr(m, "recipient_domain", "") or "",
         "subject": m.subject,
         "preview": m.preview,
         "body_html": m.body_html,
@@ -4196,7 +4791,10 @@ class OutboundAttachmentInput(BaseModel):
 
 
 class MailSend(BaseModel):
-    mailbox_id: int
+    mailbox_id: Optional[int] = None
+    # 发件身份 ID（GET /api/identities 返回的 id，如 "smtp:mailbox:12" /
+    # "oauth2:3"）；与 mailbox_id 二选一，同时给出时必须指向同一邮箱。
+    identity_id: Optional[str] = None
     recipient: str
     subject: str
     body_html: Optional[str] = ""
@@ -4309,40 +4907,49 @@ def deliver_and_record_outbound_mail(
             "size_bytes": len(raw_b),
         })
 
-    ext_pwd = mailbox.get_auth_password()
-    if require_smtp and mailbox.is_external and not (mailbox.smtp_host and ext_pwd):
-        raise HTTPException(status_code=400, detail="外部邮箱未配置 SMTP 发信服务")
-    if mailbox.is_external and mailbox.smtp_host and ext_pwd:
-        try:
-            smtp_port = int(mailbox.smtp_port or 465)
-            smtp_ip = validate_external_mail_endpoint(mailbox.smtp_host, smtp_port)
-            ssl_ctx = ssl.create_default_context()
-            if smtp_port == 465:
-                with SafeSMTP_SSL(mailbox.smtp_host, smtp_port, smtp_ip, ssl_ctx, timeout=20) as s:
-                    s.login(sender_addr, ext_pwd)
+    # 发件身份通道分发：mailbox 天然对应一个 smtp 身份，投递实现即下方
+    # 原有外部 SMTP / 本地 Postfix 路径（行为不变）。Web、Agent、MCP 三条
+    # 发信路径都汇聚到本函数，故都经通道抽象；OAuth2 身份没有 mailbox、
+    # 进不了本函数，在身份入口层（deliver_via_identity）以 501 明确拒绝。
+    identity = identity_for_mailbox(mailbox)
+
+    def _smtp_wire_send() -> None:
+        ext_pwd = mailbox.get_auth_password()
+        if require_smtp and mailbox.is_external and not (mailbox.smtp_host and ext_pwd):
+            raise HTTPException(status_code=400, detail="外部邮箱未配置 SMTP 发信服务")
+        if mailbox.is_external and mailbox.smtp_host and ext_pwd:
+            try:
+                smtp_port = int(mailbox.smtp_port or 465)
+                smtp_ip = validate_external_mail_endpoint(mailbox.smtp_host, smtp_port)
+                ssl_ctx = ssl.create_default_context()
+                if smtp_port == 465:
+                    with SafeSMTP_SSL(mailbox.smtp_host, smtp_port, smtp_ip, ssl_ctx, timeout=20) as s:
+                        s.login(sender_addr, ext_pwd)
+                        s.send_message(msg, from_addr=sender_addr, to_addrs=[rcpt_email])
+                else:
+                    with SafeSMTP(mailbox.smtp_host, smtp_port, smtp_ip, timeout=20) as s:
+                        s.ehlo()
+                        s.starttls(context=ssl_ctx)
+                        s.ehlo()
+                        s.login(sender_addr, ext_pwd)
+                        s.send_message(msg, from_addr=sender_addr, to_addrs=[rcpt_email])
+            except HTTPException:
+                raise
+            except Exception as e:
+                raise HTTPException(
+                    status_code=502,
+                    detail=f"外部邮箱 ({sender_addr} -> {mailbox.smtp_host}:{mailbox.smtp_port}) SMTP 发信失败 ({type(e).__name__})"
+                )
+        else:
+            try:
+                with smtplib.SMTP("127.0.0.1", 25, local_hostname=sender_domain, timeout=15) as s:
                     s.send_message(msg, from_addr=sender_addr, to_addrs=[rcpt_email])
-            else:
-                with SafeSMTP(mailbox.smtp_host, smtp_port, smtp_ip, timeout=20) as s:
-                    s.ehlo()
-                    s.starttls(context=ssl_ctx)
-                    s.ehlo()
-                    s.login(sender_addr, ext_pwd)
-                    s.send_message(msg, from_addr=sender_addr, to_addrs=[rcpt_email])
-        except HTTPException:
-            raise
-        except Exception as e:
-            raise HTTPException(
-                status_code=502,
-                detail=f"外部邮箱 ({sender_addr} -> {mailbox.smtp_host}:{mailbox.smtp_port}) SMTP 发信失败 ({type(e).__name__})"
-            )
-    else:
-        try:
-            with smtplib.SMTP("127.0.0.1", 25, local_hostname=sender_domain, timeout=15) as s:
-                s.send_message(msg, from_addr=sender_addr, to_addrs=[rcpt_email])
-        except Exception as e:
-            if require_smtp or os.environ.get("PRISM_DEV_ALLOW_LOCAL_SAVE", "").strip() != "1":
-                raise HTTPException(status_code=502, detail=f"本地 Postfix 投递失败: {e}")
-            print(f"SMTP delivery notice (dev local save): {e}")
+            except Exception as e:
+                if require_smtp or os.environ.get("PRISM_DEV_ALLOW_LOCAL_SAVE", "").strip() != "1":
+                    raise HTTPException(status_code=502, detail=f"本地 Postfix 投递失败: {e}")
+                print(f"SMTP delivery notice (dev local save): {e}")
+
+    dispatch_send(identity, _smtp_wire_send)
 
     new_mail = Mail(
         mailbox_id=mailbox.id,
@@ -4374,11 +4981,42 @@ def deliver_and_record_outbound_mail(
 
     return new_mail
 
+def deliver_via_identity(db: Session, identity, **kwargs) -> Mail:
+    """按发件身份投递：smtp 身份走原有 mailbox 路径；oauth2 身份通道
+    尚未实现，抛 501 明确报错——绝不降级到其他身份发出、不记已发送。"""
+    try:
+        return dispatch_send(
+            identity,
+            lambda: deliver_and_record_outbound_mail(db=db, mailbox=identity.mailbox, **kwargs),
+        )
+    except ChannelNotImplementedError as exc:
+        raise HTTPException(status_code=501, detail=str(exc)) from None
+
+
 @app.post("/api/mails")
 def send_mail(payload: MailSend, request: Request, db: Session = Depends(get_db)):
     user = require_current_user(request, db)
     if not is_user_admin(user) and not get_admin_cap(user=user).get("can_send", True):
         raise HTTPException(status_code=403, detail="管理员未开启您的发信权限")
+    if payload.identity_id:
+        identity = resolve_identity(db, user, payload.identity_id, owned_mailbox_filter(user))
+        if not identity:
+            raise HTTPException(status_code=404, detail="Identity not found")
+        if payload.mailbox_id and identity.mailbox_id != payload.mailbox_id:
+            raise HTTPException(status_code=400, detail="identity_id 与 mailbox_id 不一致")
+        new_mail = deliver_via_identity(
+            db,
+            identity,
+            recipient_addr=payload.recipient,
+            subject=payload.subject,
+            body_text=payload.body_text or "",
+            body_html=payload.body_html or "",
+            attachments=payload.attachments,
+            sender_name=payload.sender_name,
+        )
+        return {"status": "success", "id": new_mail.id, "message": "邮件已投递至 Postfix"}
+    if not payload.mailbox_id:
+        raise HTTPException(status_code=400, detail="mailbox_id 或 identity_id 必填其一")
     mailbox = db.query(Mailbox).filter(Mailbox.id == payload.mailbox_id, owned_mailbox_filter(user)).first()
     if not mailbox:
         raise HTTPException(status_code=404, detail="Mailbox not found")
@@ -4394,6 +5032,72 @@ def send_mail(payload: MailSend, request: Request, db: Session = Depends(get_db)
         sender_name=payload.sender_name,
     )
     return {"status": "success", "id": new_mail.id, "message": "邮件已投递至 Postfix"}
+
+
+# ----------------- SEND IDENTITIES（发件身份通道） -----------------
+# GET 列身份（smtp 派生自邮箱 + oauth2 占位行），不泄露任何凭据；
+# POST 只创建 oauth2 身份占位（元数据），不接受令牌——令牌将来由
+# OAuth2 授权流程写入。两端点均不在 API Key 路径白名单内（中间件
+# 对 api_key 返回 403），与外部邮箱管理一致，仅登录会话可用。
+
+@app.get("/api/identities")
+def get_identities(request: Request, db: Session = Depends(get_db)):
+    user = require_current_user(request, db)
+    items = [identity.serialize() for identity in list_identities(db, user, owned_mailbox_filter(user))]
+    return {"total": len(items), "items": items}
+
+
+class SendIdentityCreate(BaseModel):
+    address: str
+    channel_type: str  # oauth2_graph | oauth2_gmail（smtp 身份由邮箱派生，不可创建）
+    display_name: Optional[str] = ""
+    provider: Optional[str] = ""
+    oauth_client_id: Optional[str] = ""
+    oauth_tenant: Optional[str] = ""
+    scopes: Optional[str] = ""
+
+
+@app.post("/api/identities")
+def create_identity(payload: SendIdentityCreate, request: Request, db: Session = Depends(get_db)):
+    user = require_current_user(request, db)
+    channel_type = (payload.channel_type or "").strip()
+    if channel_type not in OAUTH2_CHANNELS:
+        raise HTTPException(
+            status_code=400,
+            detail="仅可创建 oauth2_graph / oauth2_gmail 身份占位；smtp 身份由邮箱派生",
+        )
+    address = _normalize_email_address(payload.address)
+    if not address:
+        raise HTTPException(status_code=400, detail="请输入有效的发件邮箱地址")
+    existing = (
+        db.query(SendIdentity)
+        .filter(
+            SendIdentity.user_id == user.id,
+            SendIdentity.address == address,
+            SendIdentity.channel_type == channel_type,
+        )
+        .first()
+    )
+    if existing:
+        raise HTTPException(status_code=409, detail="该地址的此通道身份已存在")
+    row = SendIdentity(
+        user_id=user.id,
+        address=address,
+        display_name=(payload.display_name or "").strip()[:100],
+        channel_type=channel_type,
+        provider=(payload.provider or "").strip()[:50] or CHANNEL_DEFAULT_PROVIDER[channel_type],
+        oauth_client_id=(payload.oauth_client_id or "").strip()[:255],
+        oauth_tenant=(payload.oauth_tenant or "").strip()[:100],
+        scopes=(payload.scopes or "").strip()[:2000],
+    )
+    db.add(row)
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(status_code=409, detail="该地址的此通道身份已存在") from None
+    db.refresh(row)
+    return {"status": "created", "identity": identity_for_row(row).serialize()}
 
 class MailUpdate(BaseModel):
     is_read: Optional[bool] = None
@@ -4577,6 +5281,8 @@ def serialize_agent_mail(m: Mail, include_body: bool = True, include_html: bool 
         "sender": strip_invisible_chars(m.sender or ""),
         "sender_email": parseaddr(m.sender or "")[1] or (m.sender or ""),
         "recipient": strip_invisible_chars(m.recipient or ""),
+        "recipient_address": getattr(m, "recipient_address", "") or "",
+        "recipient_domain": getattr(m, "recipient_domain", "") or "",
         "subject": strip_invisible_chars(m.subject or ""),
         "preview": clean_preview,
         "mime_body_mismatch": mime_mismatch,
@@ -4781,6 +5487,8 @@ def agent_list_mails(
     since: Optional[str] = Query(None, description="起始时间 (ISO 时间戳 或 15m / 2h / 7d)"),
     sender: Optional[str] = Query(None, description="发件人包含关键字"),
     subject: Optional[str] = Query(None, description="主题包含关键字"),
+    recipient_domain: Optional[str] = Query(None, description="原始收件人域过滤，如 aploa.com"),
+    recipient_address: Optional[str] = Query(None, description="原始收件人地址过滤，如 test@aploa.com"),
     search: Optional[str] = Query(None, description="全文检索关键字"),
     include_body: bool = Query(True, description="是否返回纯文本正文 body_text"),
     include_html: bool = Query(False, description="是否返回原始 HTML body_html"),
@@ -4857,6 +5565,10 @@ def agent_list_mails(
         q = q.filter(Mail.sender.ilike(f"%{_escape_like(sender.strip())}%", escape="\\"))
     if subject:
         q = q.filter(Mail.subject.ilike(f"%{_escape_like(subject.strip())}%", escape="\\"))
+    if recipient_domain and recipient_domain.strip():
+        q = q.filter(Mail.recipient_domain == recipient_domain.strip().lower().lstrip("@"))
+    if recipient_address and recipient_address.strip():
+        q = q.filter(Mail.recipient_address == recipient_address.strip().lower())
     if search:
         p = f"%{_escape_like(search.strip())}%"
         q = q.filter(
@@ -4864,6 +5576,8 @@ def agent_list_mails(
                 Mail.subject.ilike(p, escape="\\"),
                 Mail.sender.ilike(p, escape="\\"),
                 Mail.recipient.ilike(p, escape="\\"),
+                Mail.recipient_address.ilike(p, escape="\\"),
+                Mail.recipient_domain.ilike(p, escape="\\"),
                 Mail.body_text.ilike(p, escape="\\")
             )
         )
@@ -5090,6 +5804,7 @@ def agent_summarize_endpoint(payload: AgentMailSummaryPayload, request: Request,
 class AgentSendMailPayload(BaseModel):
     from_address: Optional[str] = Field(None, description="发件邮箱地址，如 admin@example.com")
     mailbox_id: Optional[int] = Field(None, description="或者直接指定发件 mailbox_id")
+    identity_id: Optional[str] = Field(None, description="或者指定发件身份 ID（smtp:mailbox:{id} / oauth2:{id}）；oauth2 通道尚未实现，返回 501")
     sender_name: Optional[str] = Field(None, description="可选发件人显示名称")
     to: str = Field(..., description="收件人邮箱地址")
     subject: str = Field(..., description="邮件主题")
@@ -5107,6 +5822,34 @@ def agent_send_mail(payload: AgentSendMailPayload, request: Request, db: Session
         raise HTTPException(status_code=403, detail="管理员未开启您的发信权限")
     pol = _check_agent_policy(request, is_send=True)
     mailbox = None
+    if payload.identity_id:
+        identity = resolve_identity(db, user, payload.identity_id, owned_mailbox_filter(user))
+        if not identity:
+            raise HTTPException(status_code=404, detail="Identity not found")
+        _check_agent_policy(request, target_address=identity.address, is_send=True)
+        # oauth2 身份在此以 501 明确拒绝，绝不降级到其他身份发出。
+        sent = deliver_via_identity(
+            db,
+            identity,
+            recipient_addr=payload.to,
+            subject=payload.subject,
+            body_text=payload.text or "",
+            body_html=payload.html or "",
+            attachments=payload.attachments,
+            sender_name=payload.sender_name,
+        )
+        return {
+            "status": "success",
+            "mail_id": sent.id,
+            "from": identity.address,
+            "identity_id": identity.identity_id,
+            "channel_type": identity.channel_type,
+            "to": sent.recipient,
+            "subject": sent.subject,
+            "has_attachments": sent.has_attachments,
+            "attachments": enrich_mail_attachments(sent.id, sent.attachments),
+            "created_at": format_utc_iso(sent.created_at)
+        }
     if payload.mailbox_id:
         mailbox = db.query(Mailbox).filter(Mailbox.id == payload.mailbox_id, owned_mailbox_filter(user)).first()
     elif payload.from_address:
@@ -5123,6 +5866,15 @@ def agent_send_mail(payload: AgentSendMailPayload, request: Request, db: Session
             addr = f"{pfx}@{dom_name}"
         _check_agent_policy(request, target_address=addr, is_send=True)
         mailbox = db.query(Mailbox).filter(Mailbox.address == addr, owned_mailbox_filter(user)).first()
+        if not mailbox:
+            # 该地址只有 oauth2 身份、没有邮箱：明确报通道未实现，
+            # 绝不 auto_create 一个本地邮箱静默降级发出。
+            oauth_row = find_oauth2_identity_by_address(db, user.id, addr)
+            if oauth_row:
+                raise HTTPException(
+                    status_code=501,
+                    detail=str(ChannelNotImplementedError(oauth_row.channel_type, addr)),
+                )
         if not mailbox and payload.auto_create_mailbox and adm:
             # Do not collide with another user's existing mailbox
             other_mb = db.query(Mailbox.id).filter(Mailbox.address == addr).first()

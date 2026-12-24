@@ -218,6 +218,49 @@ const handleSelectMailbox = (mb) => {
   })
 }
 
+// --- Recipient-domain classification ("按域") ---
+// Mutually exclusive with mailbox/group/tag scopes (see store.selectScope):
+// picking a domain/address replaces the current scope, picking anything
+// else clears the recipient filter. Re-clicking the active row clears it.
+const expandedRecipientDomains = ref(new Set())
+
+const isRecipientDomainExpanded = (domain) => expandedRecipientDomains.value.has(domain)
+
+const toggleRecipientDomainExpand = (domain) => {
+  if (expandedRecipientDomains.value.has(domain)) {
+    expandedRecipientDomains.value.delete(domain)
+  } else {
+    expandedRecipientDomains.value.add(domain)
+  }
+}
+
+const isRecipientDomainSelected = (domain) => store.selectedRecipientDomain === domain
+
+const isRecipientAddressSelected = (address) => store.selectedRecipientAddress === address
+
+const recipientDomainHasSelectedAddress = (node) =>
+  Boolean(
+    store.selectedRecipientAddress &&
+      (node.recipients || []).some(r => r.address === store.selectedRecipientAddress)
+  )
+
+const handleSelectRecipientDomain = (node) => {
+  expandedRecipientDomains.value.add(node.domain)
+  if (isRecipientDomainSelected(node.domain)) {
+    store.selectScope({})
+  } else {
+    store.selectScope({ recipientDomain: node.domain })
+  }
+}
+
+const handleSelectRecipientAddress = (recipient) => {
+  if (isRecipientAddressSelected(recipient.address)) {
+    store.selectScope({})
+  } else {
+    store.selectScope({ recipientAddress: recipient.address })
+  }
+}
+
 const handleSelectFolder = (folderId) => {
   store.isMobileNavOpen = false
   if (typeof window !== 'undefined' && window.innerWidth < 1024) {
@@ -996,6 +1039,116 @@ const saveMailboxSettings = async () => {
               v-if="dragMode === 'group' && groupDropTargetId === grp.group_id && groupDropPosition === 'after'"
               class="absolute -bottom-[1px] left-2 right-2 h-[1.5px] bg-[var(--accent-blue)] rounded-full z-20 pointer-events-none"
             />
+          </div>
+        </div>
+      </div>
+
+      <!-- Recipient Domains: original To domain/address classification.
+           Hidden entirely when the tree is empty or the API is unavailable. -->
+      <div
+        v-if="store.recipientDomains && store.recipientDomains.length > 0"
+        class="space-y-1 pt-2 border-t border-[var(--border-hairline)]"
+      >
+        <div class="flex items-center justify-between px-2 pb-1">
+          <div class="flex items-center gap-1.5 text-[11px] font-medium min-w-0">
+            <span class="text-[var(--text-primary)] font-semibold">按域</span>
+            <span class="text-[10.5px] text-[var(--text-faint)] font-mono tabular-nums">
+              {{ store.recipientDomainsTotal }}
+            </span>
+          </div>
+          <button
+            v-if="store.hasRecipientFilter"
+            @click="store.selectScope({})"
+            class="px-1.5 py-0.5 rounded text-[11px] text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] transition flex-shrink-0"
+            title="清除按域筛选，回到全部"
+          >
+            清除
+          </button>
+        </div>
+
+        <div>
+          <div
+            v-for="node in store.recipientDomains"
+            :key="node.domain"
+            class="relative py-[1px]"
+          >
+            <!-- Domain Row -->
+            <div
+              @click="handleSelectRecipientDomain(node)"
+              :class="[
+                'h-7 px-2 rounded-lg flex items-center justify-between cursor-pointer transition',
+                isRecipientDomainSelected(node.domain)
+                  ? 'bg-[var(--bg-active)] text-[var(--text-primary)] font-medium'
+                  : recipientDomainHasSelectedAddress(node)
+                    ? 'bg-[var(--bg-subtle)] text-[var(--text-primary)] font-medium'
+                    : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
+              ]"
+              :title="`@${node.domain} · 共 ${node.count} 封${node.unread_count ? ` · ${node.unread_count} 未读` : ''}`"
+            >
+              <div class="flex items-center gap-1.5 min-w-0">
+                <button
+                  @click.stop="toggleRecipientDomainExpand(node.domain)"
+                  class="p-0.5 text-[var(--text-muted)] hover:text-[var(--text-primary)] transition flex-shrink-0"
+                  :aria-label="isRecipientDomainExpanded(node.domain) ? '收起收件人' : '展开收件人'"
+                >
+                  <ChevronRight
+                    :class="[
+                      'w-3.5 h-3.5 transition-transform duration-150',
+                      isRecipientDomainExpanded(node.domain) ? 'rotate-90' : ''
+                    ]"
+                  />
+                </button>
+                <span class="text-[12.5px] truncate">@{{ node.domain }}</span>
+                <span class="text-[10.5px] text-[var(--text-faint)] font-mono tabular-nums flex-shrink-0">
+                  {{ node.count }}
+                </span>
+              </div>
+              <span
+                v-if="node.unread_count"
+                class="text-[11px] font-mono tabular-nums text-[var(--text-secondary)] pl-1 flex-shrink-0"
+              >
+                {{ node.unread_count }}
+              </span>
+            </div>
+
+            <!-- Recipient Addresses along 1px Tree Guide Line -->
+            <div
+              v-if="node.recipients && node.recipients.length > 0 && isRecipientDomainExpanded(node.domain)"
+              class="ml-[15px] pl-2.5 border-l border-[var(--border-hairline)] my-0.5 space-y-[1px]"
+            >
+              <div
+                v-for="recipient in node.recipients"
+                :key="recipient.address"
+                @click.stop="handleSelectRecipientAddress(recipient)"
+                :class="[
+                  'relative h-7 px-2 rounded-md flex items-center justify-between text-[12px] cursor-pointer transition',
+                  isRecipientAddressSelected(recipient.address)
+                    ? 'bg-[var(--bg-active)] text-[var(--text-primary)] font-medium'
+                    : 'text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
+                ]"
+                :title="`${recipient.address} · 共 ${recipient.count} 封${recipient.unread_count ? ` · ${recipient.unread_count} 未读` : ''}`"
+              >
+                <span
+                  :class="[
+                    'font-mono text-[11.5px] truncate min-w-0',
+                    recipient.unread_count && !isRecipientAddressSelected(recipient.address)
+                      ? 'text-[var(--text-primary)] font-medium'
+                      : ''
+                  ]"
+                >
+                  {{ recipient.address }}
+                </span>
+                <span class="flex items-center gap-1.5 flex-shrink-0 pl-1 font-mono tabular-nums">
+                  <span class="text-[10.5px] text-[var(--text-faint)]">{{ recipient.count }}</span>
+                  <span
+                    v-if="recipient.unread_count"
+                    class="text-[10.5px] text-[var(--text-primary)] font-medium"
+                  >
+                    {{ recipient.unread_count }}
+                  </span>
+                </span>
+              </div>
+            </div>
           </div>
         </div>
       </div>

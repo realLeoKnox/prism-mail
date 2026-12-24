@@ -171,6 +171,16 @@ uvicorn main:app --host 127.0.0.1 --port 8000
 | `PRISM_TRUSTED_PROXIES` | `127.0.0.1,::1` | 受信任反向代理 IP 列表（逗号分隔） |
 | `PRISM_ALLOWED_MAIL_PORTS` | `143,993,465,587,2525` | 允许连接的外部 IMAP/SMTP 端口列表 |
 | `PRISM_DEV_ALLOW_NO_VMAIL` | `0` | 设为 `1` 时允许在无 `/var/vmail` 环境下创建记录 |
+| `PRISM_PUSH_TELEGRAM_BOT_TOKEN` / `PRISM_PUSH_TELEGRAM_CHAT_ID` | 空（关） | Telegram 推送，两者都配才启用；`PRISM_PUSH_TELEGRAM_API_BASE` 可改自建 Bot API 地址 |
+| `PRISM_PUSH_NTFY_TOPIC` | 空（关） | ntfy 推送 topic（按密钥保管）；`PRISM_PUSH_NTFY_SERVER` 默认 `https://ntfy.sh`，`PRISM_PUSH_NTFY_TOKEN` 可选 |
+| `PRISM_PUSH_BARK_KEY` | 空（关） | Bark 推送 key；`PRISM_PUSH_BARK_SERVER` 默认 `https://api.day.app` |
+| `PRISM_PUSH_WEBHOOK_URL` | 空（关） | 通用 webhook 推送地址；`PRISM_PUSH_WEBHOOK_HEADERS` 为 JSON 对象字符串 |
+| `PRISM_PUSH_ALLOWED_DOMAINS` | 空（全部） | 允许推送的收件人域（逗号分隔，含子域）；验证码邮件绕过此白名单 |
+| `PRISM_PUSH_SILENT_DOMAINS` / `PRISM_PUSH_SILENT_TAGS` | 空 | 静默域/标签，绝对否决（含验证码邮件）；垃圾箱标签默认静默 |
+| `PRISM_PUSH_FRESH_WINDOW_MINUTES` | `60` | 只推此窗口内的新近邮件，历史回填不推 |
+| `PRISM_PUSH_ENABLED` | `1` | 设为 `0` 总关推送（渠道配了也不推） |
+
+新邮件推送走 outbox：与入库同事务写入 `push_outbox` 表，后台 worker 异步分发、失败指数退避重试（`PRISM_PUSH_MAX_ATTEMPTS` 默认 8）。推送内容只含发件人、主题、收件人地址/域与时间，不带正文；验证码邮件只标注「含验证码」。管理员可经 `GET /api/push/status` 查看渠道配置状态与队列计数，`POST /api/push/retry-failed` 重置失败行。完整变量清单见 [.env.example](./.env.example)。
 
 ## Agent API
 

@@ -77,6 +77,7 @@ from database import (
     SessionLocal,
     User,
 )
+from send_identity import ChannelNotImplementedError, find_oauth2_identity_by_address
 
 _IN_MCP_HTTP_REQUEST: ContextVar[bool] = ContextVar("prism_in_mcp_http_request", default=False)
 
@@ -2077,6 +2078,12 @@ async def send_mail(from_address: str, to: str, subject: str, text: str) -> dict
                 Mailbox.address == sender, _owner_filter_expr(user_id, adm)
             ).first()
             now = datetime.now(timezone.utc).replace(tzinfo=None)
+            if not mailbox:
+                # 该地址只有 oauth2 发件身份、没有邮箱：通道尚未实现，
+                # 明确报错，绝不降级到其他身份发出。
+                oauth_row = find_oauth2_identity_by_address(db, user_id, sender)
+                if oauth_row:
+                    raise ToolError(str(ChannelNotImplementedError(oauth_row.channel_type, sender)))
             if not mailbox or (mailbox.is_temp and mailbox.expires_at and mailbox.expires_at <= now):
                 raise PermissionError("Sender unavailable.")
             if mailbox.is_external and not (mailbox.smtp_host and mailbox.get_auth_password()):

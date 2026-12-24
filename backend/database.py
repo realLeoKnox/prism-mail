@@ -296,6 +296,62 @@ class Mailbox(Base):
     def get_auth_password(self) -> str:
         return decrypt_secret(self.auth_password or "")
 
+class SendIdentity(Base):
+    """发件身份（第三方 OAuth2 通道占位）。
+
+    身份 = 发件地址 + 通道类型 + 凭据引用。SMTP 身份不落此表：外部邮箱
+    （及本地邮箱）天然对应一个 smtp 身份，由 Mailbox 派生、凭据引用即
+    mailbox 本身（auth_password 单一事实源，避免回填与漂移）。此表只存
+    没有 Mailbox 可挂的 OAuth2 身份（如 Outlook Graph / Gmail API）：
+    收件靠转发聚合、发件按身份分级，这类身份是纯发件的，不应为了发信
+    在邮箱列表里伪造一个收件箱。
+
+    OAuth2 发送实现尚未落地（send_identity 通道层抛 NotImplementedError，
+    API 返回 501）；令牌字段先齐全，access/refresh token 与外部邮箱密码
+    共用同一 Fernet 加密机制（enc:v1: 前缀），永不明文落库、永不经
+    API 序列化输出。
+    """
+    __tablename__ = "send_identities"
+    __table_args__ = (
+        UniqueConstraint("user_id", "address", "channel_type", name="uq_send_identities_user_addr_channel"),
+    )
+
+    id = Column(Integer, primary_key=True, index=True)
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    address = Column(String(255), nullable=False, index=True) # 发件地址（小写）
+    display_name = Column(String(100), default="")
+    channel_type = Column(String(30), nullable=False, index=True) # oauth2_graph | oauth2_gmail（smtp 身份由 Mailbox 派生，不落表）
+    provider = Column(String(50), default="") # microsoft | google | ...
+    mailbox_id = Column(Integer, ForeignKey("mailboxes.id", ondelete="SET NULL"), nullable=True, index=True) # 可选：同地址邮箱的关联引用
+    oauth_client_id = Column(String(255), default="")
+    oauth_tenant = Column(String(100), default="") # Graph 租户（common/organizations/租户 ID）；Gmail 留空
+    scopes = Column(Text, default="") # 空格分隔的 OAuth scope
+    access_token_enc = Column(Text, default="") # Fernet 加密，见 encrypt_secret
+    refresh_token_enc = Column(Text, default="") # Fernet 加密，见 encrypt_secret
+    token_expires_at = Column(DateTime, nullable=True) # access token 过期时间（UTC naive）
+    is_enabled = Column(Boolean, default=True)
+    created_at = Column(DateTime, default=lambda: datetime.now(timezone.utc).replace(tzinfo=None))
+    updated_at = Column(DateTime, default=lambda: datetime.now(timezone.utc).replace(tzinfo=None))
+
+    user = relationship("User")
+    mailbox = relationship("Mailbox")
+
+    def set_access_token(self, plain: str) -> None:
+        self.access_token_enc = encrypt_secret(plain or "")
+
+    def get_access_token(self) -> str:
+        return decrypt_secret(self.access_token_enc or "")
+
+    def set_refresh_token(self, plain: str) -> None:
+        self.refresh_token_enc = encrypt_secret(plain or "")
+
+    def get_refresh_token(self) -> str:
+        return decrypt_secret(self.refresh_token_enc or "")
+
+    @property
+    def has_credentials(self) -> bool:
+        return bool(self.refresh_token_enc or self.access_token_enc)
+
 class Mail(Base):
     """邮件数据表"""
     __tablename__ = "mails"
@@ -308,6 +364,10 @@ class Mail(Base):
     folder = Column(String(30), default="inbox", index=True) # inbox, sent, trash, drafts, archive, junk
     sender = Column(String(150), nullable=False)
     recipient = Column(String(150), nullable=False)
+    # 原始收件人分类（转发聚合场景）：入库时从 To/Cc → Delivered-To 链 → X-Original-To
+    # 解析出的完整地址（小写）与其域；解析失败留空。recipient 保留原始 To 头原文不变。
+    recipient_address = Column(String(255), default="", index=True)
+    recipient_domain = Column(String(255), default="", index=True)
     subject = Column(String(255), nullable=False)
     preview = Column(String(255), default="")
     body_html = Column(Text, default="")
@@ -359,6 +419,45 @@ class Mail(Base):
 def _default_mail_received_at(mapper, connection, target):
     if target.received_at is None:
         target.received_at = target.created_at or datetime.now(timezone.utc).replace(tzinfo=None)
+
+class PushOutbox(Base):
+    """多渠道推送 outbox：与新邮件入库同事务写入，后台 worker 异步分发。
+
+    一行 = 一封邮件 × 一个渠道。dedup_key 唯一保证幂等（重复入队不产生
+    第二行）；payload_json 是入队时冻结的推送快照（发件人/主题/收件人/
+    时间/是否含验证码），不含正文与验证码本身。状态机 pending → sent，
+    失败留在 pending 按 next_retry_at 指数退避重试，超过上限转 failed
+    （可经 API 手动重置回 pending）。状态全在 DB，进程重启后 worker
+    捞到期 pending 继续发送。
+    """
+    __tablename__ = "push_outbox"
+    __table_args__ = (
+        UniqueConstraint("dedup_key", name="uq_push_outbox_dedup_key"),
+    )
+
+    id = Column(Integer, primary_key=True, index=True)
+    mail_id = Column(Integer, ForeignKey("mails.id", ondelete="CASCADE"), nullable=False, index=True)
+    channel = Column(String(30), nullable=False, index=True) # telegram | ntfy | bark | webhook
+    dedup_key = Column(String(255), nullable=False, unique=True, index=True) # mail:{mail_id}:{channel}
+    status = Column(String(20), nullable=False, default="pending", index=True) # pending | sent | failed
+    attempts = Column(Integer, nullable=False, default=0)
+    next_retry_at = Column(DateTime, nullable=True, index=True) # UTC naive；NULL=立即可发（pending 时）
+    last_error = Column(Text, default="") # 已脱敏的失败原因（不含 token/URL）
+    payload_json = Column(Text, nullable=False, default="{}")
+    created_at = Column(DateTime, default=lambda: datetime.now(timezone.utc).replace(tzinfo=None))
+    updated_at = Column(DateTime, default=lambda: datetime.now(timezone.utc).replace(tzinfo=None))
+    sent_at = Column(DateTime, nullable=True)
+
+    mail = relationship("Mail")
+
+    @property
+    def payload(self):
+        try:
+            parsed = json.loads(self.payload_json) if self.payload_json else {}
+        except Exception:
+            return {}
+        return parsed if isinstance(parsed, dict) else {}
+
 
 class Tag(Base):
     """邮件维度的分类标签"""
@@ -455,6 +554,38 @@ _COLUMN_MIGRATIONS = [
     ("mails", "message_id", "ALTER TABLE mails ADD COLUMN message_id VARCHAR(255)"),
     ("mails", "ai_summary_json", "ALTER TABLE mails ADD COLUMN ai_summary_json TEXT DEFAULT ''"),
     ("mails", "received_at", "ALTER TABLE mails ADD COLUMN received_at DATETIME"),
+    ("mails", "recipient_address", "ALTER TABLE mails ADD COLUMN recipient_address VARCHAR(255) DEFAULT ''"),
+    ("mails", "recipient_domain", "ALTER TABLE mails ADD COLUMN recipient_domain VARCHAR(255) DEFAULT ''"),
+    # push_outbox 是新表（init_db 的 create_all 建表）；以下条目只为修复
+    # 已存在但缺列的半成品表，沿用同一迁移风格。
+    ("push_outbox", "mail_id", "ALTER TABLE push_outbox ADD COLUMN mail_id INTEGER"),
+    ("push_outbox", "channel", "ALTER TABLE push_outbox ADD COLUMN channel VARCHAR(30) DEFAULT ''"),
+    ("push_outbox", "dedup_key", "ALTER TABLE push_outbox ADD COLUMN dedup_key VARCHAR(255)"),
+    ("push_outbox", "status", "ALTER TABLE push_outbox ADD COLUMN status VARCHAR(20) DEFAULT 'pending'"),
+    ("push_outbox", "attempts", "ALTER TABLE push_outbox ADD COLUMN attempts INTEGER DEFAULT 0"),
+    ("push_outbox", "next_retry_at", "ALTER TABLE push_outbox ADD COLUMN next_retry_at DATETIME"),
+    ("push_outbox", "last_error", "ALTER TABLE push_outbox ADD COLUMN last_error TEXT DEFAULT ''"),
+    ("push_outbox", "payload_json", "ALTER TABLE push_outbox ADD COLUMN payload_json TEXT DEFAULT '{}'"),
+    ("push_outbox", "created_at", "ALTER TABLE push_outbox ADD COLUMN created_at DATETIME"),
+    ("push_outbox", "updated_at", "ALTER TABLE push_outbox ADD COLUMN updated_at DATETIME"),
+    ("push_outbox", "sent_at", "ALTER TABLE push_outbox ADD COLUMN sent_at DATETIME"),
+    # send_identities 是新表（init_db 的 create_all 建表）；以下条目只为修复
+    # 已存在但缺列的半成品表，沿用同一迁移风格。
+    ("send_identities", "user_id", "ALTER TABLE send_identities ADD COLUMN user_id INTEGER"),
+    ("send_identities", "address", "ALTER TABLE send_identities ADD COLUMN address VARCHAR(255) DEFAULT ''"),
+    ("send_identities", "display_name", "ALTER TABLE send_identities ADD COLUMN display_name VARCHAR(100) DEFAULT ''"),
+    ("send_identities", "channel_type", "ALTER TABLE send_identities ADD COLUMN channel_type VARCHAR(30) DEFAULT ''"),
+    ("send_identities", "provider", "ALTER TABLE send_identities ADD COLUMN provider VARCHAR(50) DEFAULT ''"),
+    ("send_identities", "mailbox_id", "ALTER TABLE send_identities ADD COLUMN mailbox_id INTEGER"),
+    ("send_identities", "oauth_client_id", "ALTER TABLE send_identities ADD COLUMN oauth_client_id VARCHAR(255) DEFAULT ''"),
+    ("send_identities", "oauth_tenant", "ALTER TABLE send_identities ADD COLUMN oauth_tenant VARCHAR(100) DEFAULT ''"),
+    ("send_identities", "scopes", "ALTER TABLE send_identities ADD COLUMN scopes TEXT DEFAULT ''"),
+    ("send_identities", "access_token_enc", "ALTER TABLE send_identities ADD COLUMN access_token_enc TEXT DEFAULT ''"),
+    ("send_identities", "refresh_token_enc", "ALTER TABLE send_identities ADD COLUMN refresh_token_enc TEXT DEFAULT ''"),
+    ("send_identities", "token_expires_at", "ALTER TABLE send_identities ADD COLUMN token_expires_at DATETIME"),
+    ("send_identities", "is_enabled", "ALTER TABLE send_identities ADD COLUMN is_enabled BOOLEAN DEFAULT 1"),
+    ("send_identities", "created_at", "ALTER TABLE send_identities ADD COLUMN created_at DATETIME"),
+    ("send_identities", "updated_at", "ALTER TABLE send_identities ADD COLUMN updated_at DATETIME"),
 ]
 
 
@@ -533,9 +664,49 @@ def run_migrations_on_engine(target_engine) -> None:
                 "CREATE INDEX IF NOT EXISTS ix_mails_message_id ON mails (message_id)",
                 "CREATE INDEX IF NOT EXISTS ix_mails_received_at ON mails (received_at)",
                 "CREATE INDEX IF NOT EXISTS ix_mails_mb_folder_received ON mails (mailbox_id, folder, is_deleted, received_at)",
+                "CREATE INDEX IF NOT EXISTS ix_mails_recipient_address ON mails (recipient_address)",
+                "CREATE INDEX IF NOT EXISTS ix_mails_recipient_domain ON mails (recipient_domain)",
                 "CREATE UNIQUE INDEX IF NOT EXISTS uq_mails_mailbox_maildir_key ON mails (mailbox_id, maildir_key)",
             ]:
                 conn.execute(text(idx_stmt))
+            conn.commit()
+
+        if "push_outbox" in existing_tables:
+            for idx_stmt in [
+                "CREATE INDEX IF NOT EXISTS ix_push_outbox_mail_id ON push_outbox (mail_id)",
+                "CREATE INDEX IF NOT EXISTS ix_push_outbox_channel ON push_outbox (channel)",
+                "CREATE INDEX IF NOT EXISTS ix_push_outbox_status_next_retry ON push_outbox (status, next_retry_at)",
+            ]:
+                conn.execute(text(idx_stmt))
+            # dedup 唯一索引仅在无重复键时创建，避免半成品表里已有重复行时迁移整体失败。
+            dup_key = conn.execute(text(
+                "SELECT dedup_key FROM push_outbox WHERE dedup_key IS NOT NULL "
+                "GROUP BY dedup_key HAVING COUNT(*) > 1 LIMIT 1"
+            )).fetchone()
+            if not dup_key:
+                conn.execute(text(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS uq_push_outbox_dedup_key ON push_outbox (dedup_key)"
+                ))
+            conn.commit()
+
+        if "send_identities" in existing_tables:
+            for idx_stmt in [
+                "CREATE INDEX IF NOT EXISTS ix_send_identities_user_id ON send_identities (user_id)",
+                "CREATE INDEX IF NOT EXISTS ix_send_identities_address ON send_identities (address)",
+                "CREATE INDEX IF NOT EXISTS ix_send_identities_channel_type ON send_identities (channel_type)",
+            ]:
+                conn.execute(text(idx_stmt))
+            # (user_id, address, channel_type) 唯一索引仅在无重复键时创建，
+            # 避免半成品表里已有重复行时迁移整体失败（同 push_outbox 风格）。
+            dup_key = conn.execute(text(
+                "SELECT user_id, address, channel_type FROM send_identities "
+                "GROUP BY user_id, address, channel_type HAVING COUNT(*) > 1 LIMIT 1"
+            )).fetchone()
+            if not dup_key:
+                conn.execute(text(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS uq_send_identities_user_addr_channel "
+                    "ON send_identities (user_id, address, channel_type)"
+                ))
             conn.commit()
 
         # Data migration: If mailbox_labels is empty on a pre-labels DB, migrate once from mailbox_groups

@@ -79,6 +79,14 @@ export const useMailStore = defineStore('mail', {
     tags: [],
     selectedTag: null,
 
+    // Recipient-domain classification tree (GET /api/recipient-domains).
+    // Mutually exclusive with the mailbox/label/domain/tag scopes: picking a
+    // recipient domain/address replaces the current scope and vice versa.
+    recipientDomains: [],
+    recipientDomainsTotal: 0,
+    selectedRecipientDomain: null,
+    selectedRecipientAddress: null,
+
     mails: [],
     totalMails: 0,
     selectedMail: null,
@@ -190,8 +198,14 @@ export const useMailStore = defineStore('mail', {
         state.selectedGroupId ||
         state.selectedRole ||
         state.selectedDomainId ||
-        state.selectedTag
+        state.selectedTag ||
+        state.selectedRecipientDomain ||
+        state.selectedRecipientAddress
       )
+    },
+
+    hasRecipientFilter(state) {
+      return Boolean(state.selectedRecipientDomain || state.selectedRecipientAddress)
     },
 
     scopeLabel(state) {
@@ -219,6 +233,8 @@ export const useMailStore = defineStore('mail', {
         const d = this.currentDomain
         return d ? `@${d.name}` : ''
       }
+      if (state.selectedRecipientAddress) return `→ ${state.selectedRecipientAddress}`
+      if (state.selectedRecipientDomain) return `→ @${state.selectedRecipientDomain}`
       if (state.selectedTag) return `#${state.selectedTag}`
       return ''
     }
@@ -317,7 +333,8 @@ export const useMailStore = defineStore('mail', {
         this.fetchMailboxLabels(),
         this.fetchGroupedMailboxes(),
         this.fetchFolders(),
-        this.fetchTags()
+        this.fetchTags(),
+        this.fetchRecipientDomains()
       ])
       await this.fetchMails()
       await this.fetchCounts()
@@ -460,7 +477,8 @@ export const useMailStore = defineStore('mail', {
         this.fetchDomains(),
         this.fetchGroupedMailboxes(),
         this.fetchMails(),
-        this.fetchCounts()
+        this.fetchCounts(),
+        this.fetchRecipientDomains()
       ])
       this.notify(data.message || `已接入 ${payload.address}`, 'success')
       return data
@@ -481,7 +499,8 @@ export const useMailStore = defineStore('mail', {
           this.fetchDomains(),
           this.fetchGroupedMailboxes(),
           this.fetchMails(),
-          this.fetchCounts()
+          this.fetchCounts(),
+          this.fetchRecipientDomains()
         ])
       }
       if (isSyncError) {
@@ -723,6 +742,7 @@ export const useMailStore = defineStore('mail', {
         await this.fetchGroupedMailboxes()
         await this.fetchMails()
         await this.fetchCounts()
+        await this.fetchRecipientDomains()
         this.notify('域名已移除')
       } catch (err) {
         this.notify(err.message || '移除域名失败', 'error')
@@ -759,6 +779,7 @@ export const useMailStore = defineStore('mail', {
         await this.fetchGroupedMailboxes()
         await this.fetchMails()
         await this.fetchCounts()
+        await this.fetchRecipientDomains()
         await this.refreshAuthMe()
         this.notify('邮箱已删除')
       } catch (err) {
@@ -781,6 +802,35 @@ export const useMailStore = defineStore('mail', {
       } catch {}
     },
 
+    /**
+     * Recipient-domain tree for the sidebar "按域" section.
+     * Failure/empty is non-fatal: keep whatever we had (initially empty,
+     * which hides the section) and never surface an error to the user.
+     */
+    async fetchRecipientDomains() {
+      try {
+        const res = await fetch('/api/recipient-domains', { cache: 'no-store' })
+        if (!res.ok) return
+        const data = await res.json()
+        const domains = Array.isArray(data?.domains) ? data.domains : []
+        this.recipientDomains = domains
+          .filter(d => d && typeof d.domain === 'string' && d.domain.trim())
+          .map(d => ({
+            domain: d.domain.trim().toLowerCase(),
+            count: Number(d.count) || 0,
+            unread_count: Number(d.unread_count) || 0,
+            recipients: (Array.isArray(d.recipients) ? d.recipients : [])
+              .filter(r => r && typeof r.address === 'string' && r.address.trim())
+              .map(r => ({
+                address: r.address.trim().toLowerCase(),
+                count: Number(r.count) || 0,
+                unread_count: Number(r.unread_count) || 0
+              }))
+          }))
+        this.recipientDomainsTotal = Number(data?.total) || 0
+      } catch {}
+    },
+
     appendScopeParams(params) {
       if (this.selectedMailboxId) {
         params.append('mailbox_id', this.selectedMailboxId)
@@ -797,6 +847,12 @@ export const useMailStore = defineStore('mail', {
       }
       if (this.selectedTag) {
         params.append('tag', this.selectedTag)
+      }
+      // Recipient classification filter (address implies its domain, send one)
+      if (this.selectedRecipientAddress) {
+        params.append('recipient_address', this.selectedRecipientAddress)
+      } else if (this.selectedRecipientDomain) {
+        params.append('recipient_domain', this.selectedRecipientDomain)
       }
     },
 
@@ -840,6 +896,7 @@ export const useMailStore = defineStore('mail', {
           }
         }
         if (forceSync === true) {
+          this.fetchRecipientDomains()
           this.notify('收件箱已同步', 'success')
         }
       } catch (e) {
@@ -870,6 +927,7 @@ export const useMailStore = defineStore('mail', {
           this.fetchCounts()
           this.fetchGroupedMailboxes()
           this.fetchDomains()
+          this.fetchRecipientDomains()
         }
       } catch (e) {
         console.error('Failed to get mail detail', e)
@@ -907,6 +965,15 @@ export const useMailStore = defineStore('mail', {
         this.selectedGroupId = scope.groupId ?? null
         this.selectedRole = scope.role ?? null
         this.selectedTag = scope.tag ?? null
+        // Any scope pick that does not name a recipient filter clears it,
+        // so recipient domain/address stays mutually exclusive with the rest.
+        this.selectedRecipientAddress = scope.recipientAddress
+          ? String(scope.recipientAddress).trim().toLowerCase()
+          : null
+        this.selectedRecipientDomain =
+          !this.selectedRecipientAddress && scope.recipientDomain
+            ? String(scope.recipientDomain).trim().toLowerCase().replace(/^@/, '')
+            : null
       } else {
         this.selectedDomainId = scope
         this.selectedMailboxId = mailboxId
@@ -915,6 +982,8 @@ export const useMailStore = defineStore('mail', {
         this.selectedGroupId = null
         this.selectedRole = null
         this.selectedTag = null
+        this.selectedRecipientDomain = null
+        this.selectedRecipientAddress = null
       }
       this.fetchMails()
       this.fetchCounts()
@@ -973,6 +1042,7 @@ export const useMailStore = defineStore('mail', {
         }
         this.fetchCounts()
         this.fetchGroupedMailboxes()
+        this.fetchRecipientDomains()
         this.notify('已移至废纸篓')
       } catch (err) {
         this.notify(err.message || '删除邮件失败', 'error')
@@ -1010,6 +1080,12 @@ export const useMailStore = defineStore('mail', {
 
     async markScopeRead() {
       if (this.isBulkOperating) return
+      // Bulk endpoints do not accept recipient_domain/recipient_address yet;
+      // sending the payload without them would widen the scope to everything.
+      if (this.hasRecipientFilter) {
+        this.notify('按域筛选下暂不支持一键已读，请先清除筛选', 'error')
+        return
+      }
       this.isBulkOperating = true
       try {
         const res = await fetch('/api/mails/bulk-read', {
@@ -1028,6 +1104,7 @@ export const useMailStore = defineStore('mail', {
           this.fetchCounts(),
           this.fetchGroupedMailboxes(),
           this.fetchDomains(),
+          this.fetchRecipientDomains(),
           ...(this.streamUnreadOnly || this.selectedSmartFilter === 'unread' ? [this.fetchMails()] : [])
         ])
         this.notify(updated > 0 ? `已将 ${updated} 封邮件标为已读` : '当前范围已全部已读', 'success')
@@ -1042,6 +1119,10 @@ export const useMailStore = defineStore('mail', {
 
     async deleteScopeMails({ permanent = false } = {}) {
       if (this.isBulkOperating) return
+      if (this.hasRecipientFilter) {
+        this.notify('按域筛选下暂不支持一键删除，请先清除筛选', 'error')
+        return
+      }
       this.isBulkOperating = true
       try {
         const res = await fetch('/api/mails/bulk-delete', {
@@ -1056,7 +1137,8 @@ export const useMailStore = defineStore('mail', {
           this.fetchMails(),
           this.fetchCounts(),
           this.fetchGroupedMailboxes(),
-          this.fetchDomains()
+          this.fetchDomains(),
+          this.fetchRecipientDomains()
         ])
         if (deleted === 0) {
           this.notify('当前范围没有可删除的邮件')

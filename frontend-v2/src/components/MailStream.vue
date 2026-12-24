@@ -59,7 +59,30 @@ const clearSearch = () => {
 }
 
 const clearScopeFilter = () => {
-  store.selectScope({ domainId: null, mailboxId: null, labelId: null, smartFilter: null })
+  store.selectScope({
+    domainId: null,
+    mailboxId: null,
+    labelId: null,
+    smartFilter: null,
+    recipientDomain: null,
+    recipientAddress: null
+  })
+}
+
+// Classification tags (域:/收件人:) duplicate the recipient line below; hide
+// them as chips and keep only user-facing tags.
+const visibleTags = (mail) =>
+  (mail.tags || []).filter(
+    t => typeof t === 'string' && !t.startsWith('域:') && !t.startsWith('收件人:')
+  )
+
+// Original recipient (catch-all alias) wins over the hub mailbox address;
+// hidden when already filtering by that exact address.
+const recipientLine = (mail) => {
+  const addr = (mail.recipient_address || '').trim()
+  if (addr && store.selectedRecipientAddress !== addr.toLowerCase()) return addr
+  if (!store.selectedMailboxId && mail.mailbox_address) return mail.mailbox_address
+  return ''
 }
 
 const toggleStar = (mail) => {
@@ -68,6 +91,9 @@ const toggleStar = (mail) => {
 
 const canBulkAct = computed(() => {
   if (store.isBulkOperating) return false
+  // Bulk endpoints don't accept recipient filters yet; acting would widen
+  // the scope beyond the visible list, so disable under 按域筛选.
+  if (store.hasRecipientFilter) return false
   return store.streamUnreadOnly ? store.displayedMails.length > 0 : store.totalMails > 0
 })
 
@@ -236,7 +262,7 @@ defineExpose({
             @click="handleBulkRead"
             :disabled="!canBulkAct"
             class="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] disabled:opacity-35 disabled:cursor-not-allowed transition"
-            title="将当前范围全部未读邮件标为已读"
+            :title="store.hasRecipientFilter ? '按域筛选下暂不支持一键已读，请先清除筛选' : '将当前范围全部未读邮件标为已读'"
           >
             <CheckCheck class="w-3.5 h-3.5" />
             <span>一键已读</span>
@@ -246,7 +272,7 @@ defineExpose({
             @click="handleBulkDelete"
             :disabled="!canBulkAct"
             class="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[var(--text-secondary)] hover:text-[var(--accent-rose,#f43f5e)] hover:bg-[var(--bg-hover)] disabled:opacity-35 disabled:cursor-not-allowed transition"
-            :title="store.selectedFolder === 'trash' ? '永久清空当前废纸篓' : '将当前范围邮件一键移入废纸篓'"
+            :title="store.hasRecipientFilter ? '按域筛选下暂不支持一键删除，请先清除筛选' : store.selectedFolder === 'trash' ? '永久清空当前废纸篓' : '将当前范围邮件一键移入废纸篓'"
           >
             <Trash2 class="w-3.5 h-3.5" />
             <span>{{ store.selectedFolder === 'trash' ? '清空废纸篓' : '一键删除' }}</span>
@@ -361,20 +387,21 @@ defineExpose({
 
             <!-- Meta Footer (Only when unified view or starred/attachments) -->
             <div
-              v-if="(!store.selectedMailboxId && mail.mailbox_address) || mail.has_attachments || mail.is_starred || (mail.tags && mail.tags.length)"
+              v-if="recipientLine(mail) || mail.has_attachments || mail.is_starred || visibleTags(mail).length"
               class="flex items-center justify-between mt-1.5"
             >
-              <div class="flex items-center gap-1.5 min-w-0">
+              <div class="flex items-center gap-1.5 min-w-0 overflow-hidden">
                 <span
-                  v-if="!store.selectedMailboxId && mail.mailbox_address"
-                  class="text-[10.5px] font-mono text-[var(--text-muted)] truncate"
+                  v-if="recipientLine(mail)"
+                  class="text-[10.5px] font-mono text-[var(--text-muted)] truncate min-w-0"
+                  :title="`收件人 ${recipientLine(mail)}`"
                 >
-                  → {{ mail.mailbox_address }}
+                  → {{ recipientLine(mail) }}
                 </span>
                 <span
-                  v-for="tag in mail.tags"
+                  v-for="tag in visibleTags(mail)"
                   :key="tag"
-                  class="px-1.5 py-0.2 rounded bg-[var(--bg-pill)] text-[var(--text-secondary)] text-[10px]"
+                  class="px-1.5 py-0.2 rounded bg-[var(--bg-pill)] text-[var(--text-secondary)] text-[10px] truncate max-w-[120px] flex-shrink-0"
                 >
                   {{ tag }}
                 </span>

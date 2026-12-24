@@ -264,3 +264,17 @@ curl -s -X POST "https://mail.example.com/api/agent/reply" \
 curl -s -X POST "https://mail.example.com/api/external-mailboxes/12/sync" \
   -H "Authorization: Bearer <API_KEY>"
 ```
+
+### 3.9 发件身份通道（`GET /api/identities` · `POST /api/identities`）
+
+发件身份 = 发件地址 + 通道类型 + 凭据引用。通道分三级：
+
+| `channel_type` | 来源 | 状态 |
+|---|---|---|
+| `smtp` | 由现有邮箱派生（外部邮箱天然对应一个 smtp 身份；本地邮箱经本地 Postfix），身份 ID 形如 `smtp:mailbox:12` | 可用，行为与原邮箱发信一致 |
+| `oauth2_graph` | Outlook / Microsoft 365 第三方身份，落 `send_identities` 表，ID 形如 `oauth2:3` | **占位，未实现** |
+| `oauth2_gmail` | Gmail API 第三方身份，同上 | **占位，未实现** |
+
+- `GET /api/identities`（仅登录会话，API Key 不可访问）：列全部身份的地址、通道、`available` 与不可用原因；永不返回密码/token。
+- `POST /api/identities`（仅登录会话）：只创建 oauth2 身份占位元数据（`address`、`channel_type`，可选 `display_name`/`provider`/`oauth_client_id`/`oauth_tenant`/`scopes`），不接受令牌；令牌将来由 OAuth2 授权流程写入，落库为 Fernet 加密。
+- 按身份发信：Web `POST /api/mails` 与 Agent `POST /api/agent/send` 均可传 `identity_id`（与 `mailbox_id`/`from_address` 二选一；Agent 仍受 `allow_send` 与地址白名单约束）。以 oauth2 身份发信返回 **501「OAuth2 通道尚未实现」**，不会降级到其他身份发出；`from_address` 只有 oauth2 身份、没有邮箱时同样 501，不会自动开通本地邮箱。MCP `send_mail` 对此类地址明确报通道未实现。
